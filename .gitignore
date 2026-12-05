@@ -11,3 +11,6 @@ __pycache__/
 # OS
 Thumbs.db
 desktop.ini
+
+# auto-sync log
+.autosync/auto_push.log
