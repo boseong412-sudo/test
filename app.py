@@ -302,9 +302,9 @@ else:
 # ── ④ 데이터 챗봇 (Gemini) ─────────────────────────────────────
 # API 키는 코드에 넣지 않는다. .streamlit/secrets.toml (gitignore) 또는 환경변수 GEMINI_API_KEY 에서 읽는다.
 # 배포(Streamlit Cloud)할 때는 앱 설정의 Secrets 에 GEMINI_API_KEY 를 넣는다.
-GEMINI_MODEL = "gemini-flash-latest"
-# 첫 모델이 과부하(503)·한도초과(429)면 다음 모델로 넘어간다
-GEMINI_FALLBACKS = [GEMINI_MODEL, "gemini-2.5-flash", "gemini-flash-lite-latest"]
+GEMINI_MODEL = "gemini-3.5-flash"
+# 첫 모델이 과부하(503)·한도초과(429)·시간초과면 다음 모델로 넘어간다
+GEMINI_FALLBACKS = [GEMINI_MODEL, "gemini-3.5-flash-lite", "gemini-flash-lite-latest"]
 
 
 def stream_answer(client: genai.Client, history, config):
@@ -315,7 +315,12 @@ def stream_answer(client: genai.Client, history, config):
             stream = iter(client.models.generate_content_stream(model=model, contents=history, config=config))
             first = next(stream, None)
         except genai.errors.APIError as e:
-            if e.code in (429, 500, 503):
+            if e.code in (429, 500, 503, 504):
+                last_err = e
+                continue
+            raise
+        except Exception as e:                         # 네트워크 시간초과 등
+            if "timeout" in type(e).__name__.lower():
                 last_err = e
                 continue
             raise
@@ -340,7 +345,9 @@ def get_api_key() -> str | None:
 
 @st.cache_resource
 def get_client(api_key: str) -> genai.Client:
-    return genai.Client(api_key=api_key)
+    # 한 모델에서 오래 기다리지 않도록 시간 제한 40초, 자동 재시도 1회 (나머지는 다음 모델로)
+    return genai.Client(api_key=api_key, http_options=types.HttpOptions(
+        timeout=40_000, retry_options=types.HttpRetryOptions(attempts=2)))
 
 
 def build_context() -> str:
