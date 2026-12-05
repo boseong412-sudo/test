@@ -1,0 +1,297 @@
+"""삼성닷컴 냉장고 모니터링 대시보드
+
+실행 : streamlit run app.py
+기획 : 대시보드_기획서.md
+"""
+import glob
+import os
+import re
+
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+# 색 (기획서 6. UX 원칙)
+C_NEW, C_GONE = "#2E9E5B", "#D64545"
+C_CHEAP, C_EXP = "#2F6FDE", "#D64545"
+PRICE_COLORS = {"최대 혜택가": "#2F6FDE", "구독": "#8E6BD6", "미표기": "#A0A4AB"}
+
+st.set_page_config(page_title="삼성닷컴 냉장고 모니터링", page_icon="🧊", layout="wide")
+
+
+# ── 데이터 읽기 ──────────────────────────────────────────────
+@st.cache_data
+def read_excel(path: str, mtime: float) -> pd.DataFrame:
+    """mtime 이 캐시 키에 들어가므로 파일이 바뀌면 다시 읽는다."""
+    return pd.read_excel(path)
+
+
+def load(path: str) -> pd.DataFrame:
+    return read_excel(path, os.path.getmtime(path))
+
+
+def not_lock(f: str) -> bool:
+    return not os.path.basename(f).startswith("~$")
+
+
+def find_base_db() -> str | None:
+    dated = sorted(f for f in glob.glob(os.path.join(ROOT, "삼성닷컴", "삼성닷컴Product_DB*.xlsx")) if not_lock(f))
+    if dated:
+        return dated[-1]
+    p = os.path.join(ROOT, "삼성닷컴", "삼성닷컴_ProductDB.xlsx")
+    return p if os.path.exists(p) else None
+
+
+def price_kind(v) -> str:
+    if isinstance(v, str) and "구독" in v:
+        return "구독"
+    if isinstance(v, str) and v.strip():
+        return "최대 혜택가" if "혜택" in v else v.strip()
+    return "미표기"
+
+
+def base_code(model: str) -> str:
+    """모델명 -> 기본 모델코드 (마지막 숫자까지 + 뒤 영문 1자). SM-F971NLVIKOO -> SM-F971N"""
+    m = re.match(r"^(.*\d)([A-Z]?)", str(model).upper())
+    return (m.group(1) + m.group(2)) if m else str(model).upper()
+
+
+def norm(s) -> str:
+    return re.sub(r"\s+", "", str(s)).upper()
+
+
+base_path = find_base_db()
+if base_path is None:
+    st.error("삼성닷컴 상품 DB 파일을 찾지 못했습니다. (삼성닷컴/삼성닷컴_ProductDB.xlsx)")
+    st.stop()
+
+db = load(base_path).copy()
+db["가격표기"] = db["가격표기방식"].map(price_kind)
+db["소분류"] = db["소분류"].fillna("미분류")
+
+change_path = os.path.join(ROOT, "변경사항", "변경사항.xlsx")
+chg = load(change_path).copy() if os.path.exists(change_path) else pd.DataFrame(columns=["날짜"])
+kind_col = next((c for c in chg.columns if str(c).startswith("변동사항")), "변동사항")
+if kind_col not in chg.columns:
+    chg[kind_col] = None
+chg["날짜"] = pd.to_datetime(pd.to_numeric(chg["날짜"], errors="coerce").astype("Int64").astype(str),
+                            format="%Y%m%d", errors="coerce")
+chg = chg.dropna(subset=["날짜"])
+
+mall_files = [f for f in glob.glob(os.path.join(ROOT, "*", "수집", "*_data_*.xlsx")) if not_lock(f)]
+mall = pd.concat([load(f).assign(파일=os.path.relpath(f, ROOT)) for f in mall_files], ignore_index=True) \
+    if mall_files else pd.DataFrame()
+
+
+# ── 외부몰 동일 제품 판정 (기획서 2. 판정 규칙) ─────────────────────
+def is_same(row) -> bool:
+    name = norm(row.get("상품명"))
+    if not name or name == "NAN":
+        return False
+    if base_code(row.get("모델명")) not in name:
+        return False
+    cap = row.get("용량")
+    if isinstance(cap, str) and cap.strip() and norm(cap) not in name:
+        return False
+    return True
+
+
+if len(mall):
+    new_models = set(chg.loc[chg[kind_col] == "신규", "모델명"].dropna().astype(str))
+    mall = mall[mall["모델명"].astype(str).isin(new_models)].copy()   # 변경사항 제품을 검색한 결과만
+    mall["동일제품"] = mall.apply(is_same, axis=1)
+    same = mall[mall["동일제품"]].copy()
+else:
+    same = pd.DataFrame()
+
+sam_price = db.dropna(subset=["가격"]).drop_duplicates("모델명").set_index("모델명")["가격"]
+if len(same):
+    same["삼성닷컴가"] = same["모델명"].map(sam_price)
+    same["가격차(%)"] = (same["할인가"] - same["삼성닷컴가"]) / same["삼성닷컴가"] * 100
+
+
+# ── 사이드바 ─────────────────────────────────────────────────
+with st.sidebar:
+    st.header("필터")
+    if len(chg):
+        dmin, dmax = chg["날짜"].min().date(), chg["날짜"].max().date()
+        period = st.date_input("기간 (신상품·단종 영역)", value=(dmin, dmax), min_value=dmin, max_value=dmax)
+        if isinstance(period, tuple) and len(period) == 2:
+            d1, d2 = pd.Timestamp(period[0]), pd.Timestamp(period[1])
+        else:
+            d1 = d2 = pd.Timestamp(period[0] if isinstance(period, tuple) else period)
+    else:
+        d1 = d2 = None
+    subs = sorted({s.strip() for v in db["소분류"] for s in str(v).split(",")})
+    pick = st.multiselect("소분류 (현재 현황 영역)", subs, default=subs)
+
+    st.divider()
+    st.caption("데이터 파일")
+    st.caption(f"기준 DB : `{os.path.relpath(base_path, ROOT)}`")
+    st.caption(f"변경사항 : `{os.path.relpath(change_path, ROOT)}`")
+    st.caption("외부몰 : " + (", ".join(f"`{os.path.relpath(f, ROOT)}`" for f in mall_files) or "없음"))
+
+chg_f = chg[(chg["날짜"] >= d1) & (chg["날짜"] <= d2)] if d1 is not None else chg
+db_f = db[db["소분류"].apply(lambda v: any(s.strip() in pick for s in str(v).split(",")))]
+
+
+# ── 헤더 + KPI ───────────────────────────────────────────────
+st.title("🧊 삼성닷컴 냉장고 모니터링")
+st.caption(f"기준 DB `{os.path.basename(base_path)}` · 갱신 "
+           f"{pd.Timestamp(os.path.getmtime(base_path), unit='s', tz='UTC').tz_convert('Asia/Seoul'):%Y-%m-%d %H:%M}")
+
+n_new = int((chg_f[kind_col] == "신규").sum())
+n_gone = int((chg_f[kind_col] == "단종").sum())
+last_day = chg["날짜"].max() if len(chg) else None
+last = chg[chg["날짜"] == last_day] if last_day is not None else chg
+gap_avg = same["가격차(%)"].mean() if len(same) and same["가격차(%)"].notna().any() else None
+
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("현재 상품 수", f"{db['모델명'].nunique():,}개",
+          f"가격 표기 {int(db['가격'].notna().sum())}개", delta_color="off", delta_arrow="off", border=True)
+k2.metric("신상품 (기간)", f"{n_new}건",
+          f"{last_day:%m/%d} 신규 {int((last[kind_col] == '신규').sum())}건" if last_day is not None else None,
+          delta_color="off", delta_arrow="off", border=True)
+k3.metric("단종 (기간)", f"{n_gone}건",
+          f"{last_day:%m/%d} 단종 {int((last[kind_col] == '단종').sum())}건" if last_day is not None else None,
+          delta_color="off", delta_arrow="off", border=True)
+k4.metric("외부몰 동일제품", f"{len(same)}건",
+          f"삼성닷컴가 대비 평균 {gap_avg:+.1f}%" if gap_avg is not None else "가격 비교 불가",
+          delta_color="inverse" if gap_avg is not None else "off", delta_arrow="off", border=True)
+
+
+def empty(msg: str):
+    st.info(msg, icon="ℹ️")
+
+
+# ── ① 현재 상품 현황 ─────────────────────────────────────────
+st.subheader("① 현재 상품 현황")
+c1, c5 = st.columns([3, 2])
+
+with c1:
+    ex = db_f.assign(소분류=db_f["소분류"].str.split(",")).explode("소분류")
+    ex["소분류"] = ex["소분류"].str.strip()
+    ex = ex[ex["소분류"].isin(pick)]
+    g = ex.groupby(["소분류", "가격표기"]).size().reset_index(name="모델 수")
+    if len(g):
+        order = ex["소분류"].value_counts().index.tolist()
+        fig = px.bar(g, x="소분류", y="모델 수", color="가격표기", barmode="group", text="모델 수",
+                     color_discrete_map=PRICE_COLORS, category_orders={"소분류": order},
+                     title="소분류별 모델 수 (가격표기방식)")
+        fig.update_traces(textposition="outside", cliponaxis=False)
+        fig.update_layout(legend_title_text="", margin=dict(t=60, b=10))
+        st.plotly_chart(fig, width="stretch")
+    else:
+        empty("선택한 소분류에 상품이 없습니다.")
+
+with c5:
+    d = db_f["가격표기"].value_counts().reset_index()
+    d.columns = ["가격표기", "모델 수"]
+    if len(d):
+        fig = px.pie(d, names="가격표기", values="모델 수", hole=0.6, color="가격표기",
+                     color_discrete_map=PRICE_COLORS, title="가격표기방식 비중")
+        fig.update_traces(textinfo="percent+label", sort=False)
+        fig.update_layout(showlegend=False, margin=dict(t=60, b=10),
+                          annotations=[dict(text=f"<b>{len(db_f)}</b><br>모델", showarrow=False, font_size=18)])
+        st.plotly_chart(fig, width="stretch")
+    else:
+        empty("표시할 상품이 없습니다.")
+
+sc = db_f.dropna(subset=["가격"]).copy()
+if len(sc):
+    sc["별점(크기)"] = sc["별점"].fillna(0).clip(lower=0.5)
+    fig = px.scatter(sc, x="가격", y="리뷰", color="소분류", size="별점(크기)", size_max=14,
+                     hover_name="상품명", hover_data={"모델명": True, "가격": ":,", "별점": True, "별점(크기)": False},
+                     title="가격 × 리뷰수 (크기 = 별점, 가격이 표기된 상품만)")
+    fig.update_layout(xaxis_tickformat=",", xaxis_title="가격(원)", yaxis_title="리뷰수",
+                      legend_title_text="", margin=dict(t=60, b=10))
+    st.plotly_chart(fig, width="stretch")
+else:
+    empty("가격이 표기된 상품이 없습니다.")
+
+
+# ── ② 신상품 · 단종 변화 ──────────────────────────────────────
+st.subheader("② 신상품 · 단종 변화")
+c2, tb = st.columns([3, 2])
+
+with c2:
+    if len(chg_f):
+        days = pd.DataFrame({"날짜": sorted(chg_f["날짜"].unique())})
+        cnt = (chg_f[chg_f[kind_col].isin(["신규", "단종"])]
+               .groupby(["날짜", kind_col]).size().unstack(fill_value=0)
+               .reindex(columns=["신규", "단종"], fill_value=0).reset_index())
+        line = days.merge(cnt, on="날짜", how="left").fillna(0)
+        fig = go.Figure()
+        for k, col in (("신규", C_NEW), ("단종", C_GONE)):
+            fig.add_scatter(x=line["날짜"], y=line[k], name=k, mode="lines+markers",
+                            line=dict(color=col, width=3), marker=dict(size=9))
+        fig.update_layout(title="날짜별 신규 · 단종 건수 (변경 없는 점검일 = 0)", yaxis_title="건수",
+                          yaxis=dict(rangemode="tozero", dtick=1), xaxis_tickformat="%Y-%m-%d",
+                          legend=dict(orientation="h", y=1.08, x=1, xanchor="right"), margin=dict(t=70, b=10),
+                          height=360)
+        st.plotly_chart(fig, width="stretch")
+    else:
+        empty("선택한 기간에 변경사항이 없습니다.")
+
+with tb:
+    lst = chg_f[chg_f[kind_col].isin(["신규", "단종"])].sort_values("날짜", ascending=False)
+    if len(lst):
+        show = lst[["날짜", kind_col, "상품명", "모델명", "용량"]].rename(columns={kind_col: "구분"})
+        show["날짜"] = show["날짜"].dt.strftime("%Y-%m-%d")
+        st.markdown("**신규 · 단종 목록**")
+        st.dataframe(
+            show.style.map(lambda v: f"color:{C_NEW};font-weight:600" if v == "신규"
+                           else (f"color:{C_GONE};font-weight:600" if v == "단종" else ""), subset=["구분"]),
+            hide_index=True, width="stretch")
+    else:
+        empty("신규 · 단종 상품이 없습니다.")
+
+
+# ── ③ 외부 쇼핑몰 현황 (동일 제품만) ──────────────────────────────
+st.subheader("③ 외부 쇼핑몰 현황 (동일 제품만)")
+st.caption("동일 제품 = 상품명에 기본 모델코드(예: SM-F971NLVIKOO → SM-F971N)와 같은 용량 표기가 모두 들어 있는 상품")
+
+gp = same.dropna(subset=["가격차(%)"]) if len(same) else pd.DataFrame()
+if len(gp):
+    agg = (gp.groupby(["모델명", "쇼핑몰"])
+             .agg(최저할인가=("할인가", "min"), 삼성닷컴가=("삼성닷컴가", "first"))
+             .reset_index())
+    agg["가격차(%)"] = (agg["최저할인가"] - agg["삼성닷컴가"]) / agg["삼성닷컴가"] * 100
+    agg["항목"] = agg["모델명"] + " · " + agg["쇼핑몰"]
+    agg = agg.sort_values("가격차(%)")
+    lim = max(5, agg["가격차(%)"].abs().max() * 1.3)
+    fig = go.Figure(go.Bar(
+        x=agg["가격차(%)"], y=agg["항목"], orientation="h",
+        marker_color=[C_CHEAP if v < 0 else C_EXP for v in agg["가격차(%)"]],
+        text=[f"{v:+.1f}%" for v in agg["가격차(%)"]], textposition="outside", cliponaxis=False,
+        customdata=agg[["최저할인가", "삼성닷컴가"]],
+        hovertemplate="%{y}<br>외부몰 최저 %{customdata[0]:,.0f}원<br>삼성닷컴 %{customdata[1]:,.0f}원"
+                      "<br>차이 %{x:+.1f}%<extra></extra>"))
+    fig.add_vline(x=0, line_color="#888", line_width=1)
+    fig.update_layout(title="삼성닷컴가 대비 외부몰 최저 할인가 차이 (← 외부몰이 저렴 | 외부몰이 비쌈 →)",
+                      xaxis=dict(range=[-lim, lim], ticksuffix="%"), yaxis_title="",
+                      height=max(260, 60 * len(agg) + 120), margin=dict(t=70, b=10))
+    st.plotly_chart(fig, width="stretch")
+else:
+    empty("삼성닷컴 가격이 있는 동일 제품이 없어 가격 비교 차트를 그릴 수 없습니다.")
+
+if len(same):
+    cols = [c for c in ["쇼핑몰", "모델명", "용량", "검색어", "순위", "상품명", "할인가", "삼성닷컴가", "가격차(%)",
+                        "별점", "리뷰수", "수집일자", "상품URL"] if c in same.columns]
+    st.markdown(f"**동일 제품 상세** — 외부몰 수집 {len(mall)}건 중 {len(same)}건")
+    st.dataframe(
+        same[cols].sort_values(["모델명", "쇼핑몰", "순위"]),
+        hide_index=True, width="stretch",
+        column_config={
+            "상품URL": st.column_config.LinkColumn("상품URL", display_text="열기"),
+            "할인가": st.column_config.NumberColumn("할인가(원)", format="localized"),
+            "삼성닷컴가": st.column_config.NumberColumn("삼성닷컴가(원)", format="localized"),
+            "수집일자": st.column_config.NumberColumn(format="%d"),
+            "가격차(%)": st.column_config.NumberColumn(format="%+.1f%%"),
+            "순위": st.column_config.NumberColumn(format="%d"),
+        })
+else:
+    empty("외부몰 수집 결과 중 변경사항 제품과 동일한 상품이 없습니다.")
