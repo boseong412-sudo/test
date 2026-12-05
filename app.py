@@ -11,6 +11,8 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+from google import genai
+from google.genai import types
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 
@@ -295,3 +297,129 @@ if len(same):
         })
 else:
     empty("외부몰 수집 결과 중 변경사항 제품과 동일한 상품이 없습니다.")
+
+
+# ── ④ 데이터 챗봇 (Gemini) ─────────────────────────────────────
+# API 키는 코드에 넣지 않는다. .streamlit/secrets.toml (gitignore) 또는 환경변수 GEMINI_API_KEY 에서 읽는다.
+# 배포(Streamlit Cloud)할 때는 앱 설정의 Secrets 에 GEMINI_API_KEY 를 넣는다.
+GEMINI_MODEL = "gemini-flash-latest"
+# 첫 모델이 과부하(503)·한도초과(429)면 다음 모델로 넘어간다
+GEMINI_FALLBACKS = [GEMINI_MODEL, "gemini-2.5-flash", "gemini-flash-lite-latest"]
+
+
+def stream_answer(client: genai.Client, history, config):
+    """응답을 조각(text)으로 내보낸다. 일시 오류면 다음 모델로 재시도."""
+    last_err = None
+    for model in GEMINI_FALLBACKS:
+        try:
+            stream = iter(client.models.generate_content_stream(model=model, contents=history, config=config))
+            first = next(stream, None)
+        except genai.errors.APIError as e:
+            if e.code in (429, 500, 503):
+                last_err = e
+                continue
+            raise
+        st.session_state.chat_model = model
+        if first is not None and first.text:
+            yield first.text
+        for chunk in stream:
+            if chunk.text:
+                yield chunk.text
+        return
+    raise last_err
+
+
+def get_api_key() -> str | None:
+    try:
+        if "GEMINI_API_KEY" in st.secrets:
+            return st.secrets["GEMINI_API_KEY"]
+    except Exception:                                  # secrets.toml 이 없으면 예외
+        pass
+    return os.environ.get("GEMINI_API_KEY")
+
+
+@st.cache_resource
+def get_client(api_key: str) -> genai.Client:
+    return genai.Client(api_key=api_key)
+
+
+def build_context() -> str:
+    """대시보드 데이터를 챗봇이 읽을 수 있는 텍스트로. (사이드바 필터와 무관하게 전체 데이터)"""
+    db_cols = [c for c in ["모델명", "상품명", "소분류", "가격", "가격표기", "별점", "리뷰", "용량", "옵션"] if c in db.columns]
+    ch = chg[chg[kind_col].isin(["신규", "단종"])].copy()
+    ch["날짜"] = ch["날짜"].dt.strftime("%Y-%m-%d")
+    ch_cols = [c for c in ["날짜", kind_col, "상품명", "모델명", "용량"] if c in ch.columns]
+    checked = sorted(chg["날짜"].dt.strftime("%Y-%m-%d").unique())
+    sm_cols = [c for c in ["쇼핑몰", "모델명", "용량", "순위", "상품명", "할인가", "삼성닷컴가", "가격차(%)",
+                           "별점", "리뷰수", "수집일자"] if len(same) and c in same.columns]
+    parts = [
+        "너는 삼성닷컴 냉장고 모니터링 대시보드의 데이터 분석 도우미다.",
+        "아래 데이터에 있는 내용만 근거로 한국어로 간결하게 답한다. 데이터에 없으면 없다고 말하고 추측하지 않는다.",
+        "금액은 원 단위에 천 단위 쉼표를 붙인다. 필요하면 표(마크다운)로 정리한다.",
+        "",
+        f"[기준 DB] 파일 {os.path.basename(base_path)}, 모델 {db['모델명'].nunique()}개 "
+        f"(가격 표기 {int(db['가격'].notna().sum())}개). 가격은 삼성닷컴 목록의 최대 혜택가.",
+        db[db_cols].to_csv(index=False),
+        f"[변경사항] 모니터링 점검일: {', '.join(checked) or '없음'}. 신규·단종 목록:",
+        ch[ch_cols].rename(columns={kind_col: "구분"}).to_csv(index=False) if len(ch) else "(없음)",
+        "[외부 쇼핑몰 동일 제품] 변경사항의 신규 제품을 외부몰에서 검색한 결과 중 모델코드·용량이 일치하는 상품. "
+        "가격차(%) = (외부몰 할인가 - 삼성닷컴가) / 삼성닷컴가.",
+        same[sm_cols].to_csv(index=False) if len(same) else "(없음)",
+    ]
+    return "\n".join(parts)
+
+
+st.subheader("④ 데이터 챗봇")
+st.caption(f"Gemini(`{GEMINI_MODEL}`)가 이 대시보드의 데이터(상품 DB · 변경사항 · 외부몰 동일 제품)를 보고 답합니다. "
+           "사이드바 필터와 관계없이 전체 데이터를 기준으로 합니다.")
+
+api_key = get_api_key()
+if not api_key:
+    empty("GEMINI_API_KEY 가 없습니다. `.streamlit/secrets.toml` 에 `GEMINI_API_KEY = \"...\"` 를 넣어 주세요.")
+else:
+    if "chat" not in st.session_state:
+        st.session_state.chat = []
+
+    top = st.columns([6, 1])
+    if top[1].button("대화 지우기", width="stretch", disabled=not st.session_state.chat):
+        st.session_state.chat = []
+        st.rerun()
+
+    examples = ["가장 비싼 4도어 냉장고 3개는?", "리뷰가 가장 많은 상품은?", "외부몰 가격이 삼성닷컴보다 싼 곳이 있어?"]
+    picked = None
+    if not st.session_state.chat:
+        cols = st.columns(len(examples))
+        for col, q in zip(cols, examples):
+            if col.button(q, width="stretch"):
+                picked = q
+
+    for m in st.session_state.chat:
+        with st.chat_message(m["role"], avatar="🧑" if m["role"] == "user" else "🤖"):
+            st.markdown(m["content"])
+
+    prompt = st.chat_input("데이터에 대해 물어보세요 (예: 1도어 중 구독 전용 상품은 몇 개야?)") or picked
+    if prompt:
+        st.session_state.chat.append({"role": "user", "content": prompt})
+        with st.chat_message("user", avatar="🧑"):
+            st.markdown(prompt)
+
+        history = [types.Content(role="user" if m["role"] == "user" else "model",
+                                 parts=[types.Part(text=m["content"])])
+                   for m in st.session_state.chat]
+        config = types.GenerateContentConfig(
+            system_instruction=build_context(),
+            temperature=0.2,
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        )
+        with st.chat_message("assistant", avatar="🤖"):
+            try:
+                answer = st.write_stream(stream_answer(get_client(api_key), history, config))
+                if st.session_state.get("chat_model") not in (None, GEMINI_MODEL):
+                    st.caption(f"`{GEMINI_MODEL}` 과부하로 `{st.session_state.chat_model}` 가 답했습니다.")
+            except Exception as e:
+                answer = None
+                st.error(f"Gemini 호출 실패: {type(e).__name__}: {str(e)[:300]}")
+        if answer:
+            st.session_state.chat.append({"role": "assistant", "content": answer})
+        else:
+            st.session_state.chat.pop()                    # 실패한 질문은 기록에서 뺀다

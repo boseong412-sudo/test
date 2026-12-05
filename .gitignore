@@ -14,3 +14,7 @@ desktop.ini
 
 # auto-sync log
 .autosync/auto_push.log
+
+# secrets (API keys)
+.streamlit/secrets.toml
+.env
